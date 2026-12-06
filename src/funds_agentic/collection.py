@@ -3,11 +3,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 from collections.abc import Iterator
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
+from datetime import datetime
+from .inputs import factsheet_key, normalized_url
 from playwright.sync_api import BrowserContext, Page, TimeoutError as PWTimeout, expect, sync_playwright
 from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential
-from .models import Config, FundRecord, InputFund, SectorRecord, FUND_PERIODS, SECTOR_PERIODS
-from .parsing import MISSING, ExtractionError, clean, header_map, labeled_row, number, performance, ranking
+from .models import Config, FundRecord, InputFund, SectorRecord, RunResult, FUND_PERIODS, QUARTILE_COLUMNS, SECTOR_PERIODS
+from .parsing import IdentityError, cell_status, valid_isin, MISSING, ExtractionError, clean, header_map, labeled_row, number, performance, ranking
 from .selectors import SECTORS_URL, SECTORS_TABLE_CONTAINER, COOKIE_ALLOW_ALL, INVESTOR_LABEL, AGREE_BUTTON
 from .utils.logging_setup import setup_logger
 
@@ -74,7 +76,7 @@ def browser_session(cfg: Config) -> Iterator[BrowserContext]:
 TABLE_ROWS = """el => Array.from(el.rows).map(r => Array.from(r.cells).flatMap(c => Array(c.colSpan || 1).fill(c.textContent.trim())))"""
 
 def unit_tables_for_page(units, name: str, url: str) -> list[list[list[str]]]:
-    identity = re.search(r"/factsheets/([^/]+)/([^/]+)", url, re.I)
+    identity = re.search(r"/factsheets/([^/]+)/([^/]+)", urlsplit(url).path, re.I)
     key = ":".join(identity.groups()).upper() if identity else None
     # Other share classes have explicit factsheet links. The current class is
     # rendered without a link; its identity is checked against the Citicode grid.
@@ -97,7 +99,7 @@ def unit_tables_for_page(units, name: str, url: str) -> list[list[list[str]]]:
                     if len(row) > max(labels.values()) and row[labels["citicode"]].casefold() == identity.group(2).casefold():
                         codes.append(clean(row[labels["name"]]))
         if identifiers_present and (not codes or any(value != name for value in codes)):
-            raise ExtractionError("Unit Citicode does not identify the requested fund")
+            raise IdentityError("Unit Citicode does not identify the requested fund")
     return tables
 
 
@@ -106,7 +108,7 @@ def grid_fields(name: str, tables: list[list[list[str]]]) -> dict[str, str]:
     fields: dict[str, str] = {}
     aliases = {"mid": "mid price", "mid price": "mid price", "bid": "bid price",
                "offer": "offer price", "price": "mid price", "currency": "currency",
-               "fe fundinfo risk score": "fe fundinfo risk score"}
+               "isin": "isin", "citicode": "citicode", "fe fundinfo risk score": "fe fundinfo risk score"}
     for rows in tables:
         for index, headers in enumerate(rows):
             positions = {clean(cell).casefold().rstrip(":"): i for i, cell in enumerate(headers)}
@@ -115,7 +117,7 @@ def grid_fields(name: str, tables: list[list[list[str]]]) -> dict[str, str]:
             name_index = positions["name"]
             matches = [row for row in rows[index+1:] if len(row) > name_index and clean(row[name_index]) == name]
             if len(matches) != 1:
-                raise ExtractionError("Missing or ambiguous share-class row in unit grid")
+                raise IdentityError("Missing or ambiguous share-class row in unit grid")
             row = matches[0]
             if len(row) != len(headers):
                 raise ExtractionError("Unit grid cells do not align with labeled headers")
@@ -127,16 +129,52 @@ def grid_fields(name: str, tables: list[list[list[str]]]) -> dict[str, str]:
                 if key.endswith("price") and value.casefold() not in MISSING and date and re.fullmatch(r"\d{2}/\d{2}/\d{4}", date) and "(" not in value:
                     value += f" ({date})"
                 if key in fields and fields[key] != value:
-                    raise ExtractionError(f"Conflicting {key} unit-grid fields")
+                    raise (IdentityError if key in {"isin", "citicode"} else ExtractionError)(f"Conflicting {key} unit-grid fields")
                 fields[key] = value
     return fields
+
+
+def effective_date(value: str) -> str:
+    for fmt in ("%d/%m/%Y", "%d.%m.%Y", "%Y-%m-%d", "%d-%b-%Y"):
+        try:
+            return datetime.strptime(clean(value), fmt).strftime("%d/%m/%Y")
+        except ValueError:
+            continue
+    raise ExtractionError(f"Unrecognised effective date: {value!r}")
+
+
+def parse_price(raw: str, currency: str | None):
+    match = re.fullmatch(r"([£$€]?[\d,.]+)\s*(p|c|¢|GBP|GBX|USD|EUR)?(?:\s*\((\d{2}/\d{2}/\d{4})\))?", raw, re.I)
+    if not match:
+        raise ExtractionError(f"Unrecognised or undecodable price: {raw!r}")
+    price, suffix, date = match.groups()
+    number(price.lstrip("£$€"))
+    unit = suffix or {"£": "GBP", "€": "EUR", "$": "$"}.get(price[0]) or currency
+    if suffix and suffix.lower() != "p":
+        price += suffix
+    return price, unit, date
 
 
 def parse_fund_tables(name: str, tables: list[list[list[str]]], rec: InputFund,
                       sector: str | None, sector_url: str | None,
                       unit_tables: list[list[list[str]]] | None = None) -> FundRecord:
-    candidates = []
-    quartiles = []
+    status = {}
+    warnings = []
+
+    def read(label, raw, parser):
+        status[label] = cell_status(raw)
+        if status[label] == "extracted":
+            try:
+                return parser(raw)
+            except ExtractionError as exc:
+                status[label] = "extraction_error"
+                warnings.append(f"{label}: {exc}")
+        elif status[label] == "missing":
+            warnings.append(f"{label}: source row/cell missing or empty")
+        return None
+
+    candidate = None
+    rank_rows = []
     for rows in tables:
         if not rows:
             continue
@@ -147,65 +185,101 @@ def parse_fund_tables(name: str, tables: list[list[list[str]]], rec: InputFund,
         row = labeled_row(rows[1:], name)
         if row is None:
             continue
-        candidates.append(performance(row, positions))
-        rank = labeled_row(rows[1:], "Quartile Ranking")
-        # Compatibility: the historic Quartile column refers to the 3-month ranking.
-        if rank:
-            if len(rank) <= positions["3m"]:
-                raise ExtractionError("Quartile row is shorter than its headers")
-            quartiles.append(ranking(rank[positions["3m"]]))
-    if not candidates:
+        values = {p: read(p, row[i] if i < len(row) else None, number) for p, i in positions.items()}
+        if candidate is not None and candidate != values:
+            raise ExtractionError("Conflicting cumulative performance tables")
+        candidate = values
+        rank_rows.extend((r, positions) for r in rows[1:] if r and clean(r[0]).casefold().rstrip(":") == "quartile ranking")
+    if candidate is None:
         raise ExtractionError("Named cumulative performance row not found")
-    if any(value != candidates[0] for value in candidates[1:]):
-        raise ExtractionError("Conflicting cumulative performance tables")
-    if quartiles and any(value != quartiles[0] for value in quartiles[1:]):
-        raise ExtractionError("Conflicting quartile rows")
-    fields = grid_fields(name, unit_tables if unit_tables is not None else tables)
+
+    quartiles = {}
+    for period, label in zip(FUND_PERIODS, QUARTILE_COLUMNS):
+        raw_ranks = {clean(row[pos[period]]) if len(row) > pos[period] else None for row, pos in rank_rows}
+        if len(raw_ranks) > 1:
+            quartiles[label] = None
+            status[label] = "extraction_error"
+            warnings.append(f"{label}: conflicting ranking rows")
+        else:
+            quartiles[label] = read(label, next(iter(raw_ranks), None), ranking)
+    status["Quartile"] = status["quartile_3m"]
+
+    try:
+        fields = grid_fields(name, tables if unit_tables is None else unit_tables)
+    except IdentityError:
+        raise
+    except ExtractionError as exc:
+        fields = {}
+        warnings.append(str(exc))
+    conflicts = set()
+    aliases = {"bid": "bid price", "offer": "offer price", "mid": "mid price", "price": "mid price"}
     for rows in tables:
         for row in rows:
-            if len(row) == 2:
-                key = clean(row[0]).casefold().rstrip(":")
-                key = {"bid": "bid price", "offer": "offer price", "mid": "mid price", "price": "mid price"}.get(key, key)
-                if key in {"mid price", "bid price", "offer price", "fe fundinfo risk score", "sector", "aic sector"}:
-                    value = clean(row[1])
-                    if key in fields and fields[key] != value:
-                        raise ExtractionError(f"Conflicting {key} fields")
-                    fields[key] = value
+            if len(row) != 2:
+                continue
+            key = clean(row[0]).casefold().rstrip(":")
+            key = aliases.get(key, key)
+            if key not in {"mid price", "bid price", "offer price", "sector", "aic sector", "currency",
+                           "fe fundinfo risk score", "isin", "citicode", "performance as at", "performance date"}:
+                continue
+            value = clean(row[1])
+            if key in fields and fields[key] != value:
+                if key in {"isin", "citicode"}:
+                    raise IdentityError(f"Conflicting {key}: {fields[key]} and {value}")
+                conflicts.add(key)
+                warnings.append(f"Conflicting {key} fields")
+            fields[key] = value
+    for key in conflicts:
+        fields.pop(key)
+    isin = read("isin", fields["isin"], valid_isin) if "isin" in fields else None
+    code = factsheet_key(rec.url)
+    if code and cell_status(fields.get("citicode")) == "extracted" and code.split("/")[1] != fields["citicode"].upper():
+        raise IdentityError(f"Requested {code}, found Citicode {fields['citicode']}")
+    if rec.expected_isin and rec.expected_isin != isin:
+        if isin:
+            raise IdentityError(f"Expected ISIN {rec.expected_isin}, found {isin}")
+        warnings.append(f"Could not confirm expected ISIN {rec.expected_isin}")
+
+    def risk_score(value):
+        risk = number(value)
+        if risk is None or risk < 0 or not risk.is_integer():
+            raise ExtractionError(f"Invalid risk score: {value!r}")
+        return int(risk)
+
+    risk = read("FERisk", fields.get("fe fundinfo risk score"), risk_score)
+    currency = fields.get("currency") if cell_status(fields.get("currency")) == "extracted" else None
+    quotes = [fields[k] for k in ("mid price", "bid price", "offer price") if k in fields]
+    raw = next((q for q in quotes if cell_status(q) == "extracted"), next(iter(quotes), None))
+    price, unit, date = read("price", raw, lambda v: parse_price(v, currency)) or (None, None, None)
+    if raw and not date:
+        date_match = re.search(r"\((\d{2}/\d{2}/\d{4})\)$", raw)
+        date = date_match.group(1) if date_match else None
+    if price and not unit:
+        warnings.append("Price quote unit missing")
     sector_field = fields.get("sector") or fields.get("aic sector")
-    if not sector and sector_field:
-        sector = re.sub(r"\s*\(View (?:more|sector)\)\s*$", "", sector_field, flags=re.I)
-    warnings = []
-    price, price_unit, price_date = None, None, None
-    raw_price = next((fields[key] for key in ("mid price", "bid price", "offer price")
-                      if key in fields and fields[key].casefold() not in MISSING), None)
-    if raw_price:
-        if "\ufffd" in raw_price:
-            warnings.append(f"Price unavailable: source contains an undecodable currency/unit: {raw_price}")
-            date = re.search(r"\((\d{2}/\d{2}/\d{4})\)", raw_price)
-            price_date = date.group(1) if date else None
-        else:
-            match = re.fullmatch(r"([\u00a3$\u20ac]?[\d,.]+)\s*(p|c|\u00a2|GBP|GBX|USD|EUR)?(?:\s*\((\d{2}/\d{2}/\d{4})\))?", raw_price, re.I)
-            if not match:
-                raise ExtractionError(f"Unrecognized price field: {raw_price!r}")
-            price, price_unit, price_date = match.groups()
-            number(price.lstrip("\u00a3$\u20ac"))
-            if price_unit and price_unit.lower() != "p":
-                price += price_unit
-    if price is not None and price_unit is None:
-        price_unit = fields.get("currency")
-    risk = number(fields["fe fundinfo risk score"]) if "fe fundinfo risk score" in fields else None
-    if risk is not None and (risk < 0 or not risk.is_integer()):
-        raise ExtractionError("Invalid FE risk score")
-    for key, value in candidates[0].items():
-        if value is None:
-            warnings.append(f"Source return unavailable: {key}")
-    for label, value in (("sector", sector), ("price", price), ("FE risk", risk), ("quartile", quartiles[0] if quartiles else None)):
-        if value is None:
-            warnings.append(f"Source field absent or unavailable: {label}")
-    return FundRecord(name=name, url=rec.url, hold=rec.hold, holding_pct=rec.holding_pct,
-        performance=candidates[0], sector=sector, sector_url=sector_url,
-        quartile=quartiles[0] if quartiles else None, fe_risk=int(risk) if risk is not None else None,
-        price=price, price_unit=price_unit, price_date=price_date, warnings=warnings)
+    if sector_field:
+        sector_field = re.sub(r"\s*\(View (?:more|sector)\)\s*$", "", sector_field, flags=re.I)
+    status["Sector"] = cell_status(sector or sector_field)
+    if sector and sector_field and sector != sector_field or conflicts & {"sector", "aic sector"}:
+        status["Sector"] = "extraction_error"
+        warnings.append(f"Conflicting classification: {sector!r}, {sector_field!r}")
+    sector = sector or sector_field
+    if status["Sector"] in {"unavailable", "missing", "not_applicable"}:
+        sector = None
+    if "fe fundinfo risk score" in conflicts:
+        status["FERisk"] = "extraction_error"
+    if not price and conflicts & {"mid price", "bid price", "offer price"}:
+        status["price"] = "extraction_error"
+    date_text = fields.get("performance as at") or fields.get("performance date")
+    performance_date = read("performance_date", date_text, effective_date) if date_text else None
+    if date:
+        date = read("price_date", date, effective_date)
+    return FundRecord(name=name, url=rec.url, source_url=rec.source_url or rec.url,
+        normalized_url=normalized_url(rec.url) if code else None, isin=isin, currency=currency,
+        hold=rec.hold, holding_pct=rec.holding_pct, performance=candidate, sector=sector, sector_url=sector_url,
+        quartile=quartiles["quartile_3m"], **quartiles, fe_risk=risk, price=price, price_unit=unit, price_date=date,
+        source_date=performance_date,
+        field_status=status, warnings=list(dict.fromkeys(warnings)))
 
 def collect_fund(ctx: BrowserContext, rec: InputFund, cfg: Config) -> FundRecord:
     for attempt in attempts(cfg):
@@ -214,38 +288,82 @@ def collect_fund(ctx: BrowserContext, rec: InputFund, cfg: Config) -> FundRecord
                 expect(page.locator("h1").first).not_to_be_empty(timeout=cfg.nav_timeout_sec * 1000)
             except AssertionError as exc:
                 raise TransientSourceError("Fund identity did not load") from exc
+            if (urlsplit(page.url).hostname not in {"trustnet.com", "www.trustnet.com"}
+                    or factsheet_key(rec.url) != factsheet_key(page.url)):
+                raise IdentityError(f"Factsheet redirected to a different identity: {page.url}")
             name = clean(page.locator("h1").first.inner_text())
             # Both mobile and desktop tables can exist. Wait for the named row.
             page.wait_for_function("""name => Array.from(document.querySelectorAll('table')).some(t =>
+                Array.from(t.rows[0]?.cells || []).some(c => /^3\\s*m/i.test(c.textContent.trim())) &&
                 Array.from(t.rows).some(r => r.cells[0]?.textContent.trim() === name))""", arg=name)
             units = page.locator("section.component").filter(
                 has=page.locator("h2,h3").filter(has_text=re.compile(r"^\s*Unit (?:Information|Details)\s*$")))
+            incomplete = False
             for component in units.all():
                 try:
                     component.locator("tbody tr").first.wait_for(state="attached", timeout=cfg.nav_timeout_sec * 1000)
                 except PWTimeout:
-                    if not component.get_by_text("Component failed to load", exact=True).count():
-                        raise TransientSourceError("Unit information did not finish loading")
+                    incomplete = True
             tables = page.locator("table").evaluate_all("els => els.map(" + TABLE_ROWS + ")")
+            # Only attribute a caption date to returns when its own table has the
+            # requested fund row and cumulative-period headers.
+            captions = page.locator("table caption").evaluate_all("""(els, name) => els.filter(c => {
+                const rows = Array.from(c.parentElement.rows);
+                return rows[0] && Array.from(rows[0].cells).some(h => /^3\\s*m/i.test(h.textContent.trim()))
+                    && rows.some(r => r.cells[0]?.textContent.trim() === name);
+            }).map(c => c.textContent)""", name)
+            # Trustnet places the effective date in the cumulative table's
+            # Performance criteria popover, often outside the table itself.
+            criteria = page.locator('[data-bs-content*="Performance as at"]').evaluate_all(r"""(els, name) =>
+                els.filter(el => {
+                    let block = el.parentElement;
+                    while (block && !block.querySelector("table")) block = block.parentElement;
+                    return block && Array.from(block.querySelectorAll("table")).some(t => {
+                        const header = Array.from(t.rows[0]?.cells || [], c => c.textContent.trim());
+                        return ["3m", "6m", "1y", "3y", "5y"].every(p =>
+                            header.some(h => h.toLowerCase().replace(/\s/g, "").replace(/\(%?\)$/, "") === p))
+                            && Array.from(t.rows).some(r => r.cells[0]?.textContent.trim() === name);
+                    });
+                }).map(el => el.getAttribute("data-bs-content"))""", name)
+            for caption in [*captions, *criteria]:
+                match = re.search(r"(?:as (?:at|of)|to)\s*:?\s*(\d{2}/\d{2}/\d{4})\b", caption, re.I)
+                if match:
+                    tables.append([["Performance as at", match.group(1)]])
             if not any(any(row and clean(row[0]) == name for row in table) for table in tables):
                 raise TransientSourceError("Trustnet fund components failed to load")
             links = page.locator('a[href*="sector="]').evaluate_all("els => els.map(e => ({name:e.textContent.trim(),url:e.getAttribute('href')}))")
             sectors = {(clean(link["name"]), urljoin(page.url, link["url"]))
-                       for link in links if re.match(r"^(?:IA|IT|PN|LF|FO|ETF) ", clean(link["name"]))}
-            if len(sectors) > 1:
-                raise ExtractionError("Ambiguous fund sector links")
-            sector, sector_url = next(iter(sectors), (None, None))
+                       for link in links if re.match(r"^(?:IA|IT|PN|LF|FO|Gbl ETF|ETF) ", clean(link["name"]))}
+            sector, sector_url = next(iter(sectors)) if len(sectors) == 1 else (None, None)
             unit_tables = unit_tables_for_page(units, name, rec.url) if units.count() else []
             record = parse_fund_tables(name, tables, rec, sector, sector_url, unit_tables)
-            if page.get_by_text("Component failed to load", exact=True).count():
-                record.warnings.append("One or more source components failed to load; inspect optional fields")
+            if len(sectors) > 1:
+                record.field_status["Sector"] = "extraction_error"
+                record.warnings.append(f"Ambiguous sector links: {sorted(sectors)}")
+            if incomplete or page.get_by_text("Component failed to load", exact=True).count():
+                for field, state in record.field_status.items():
+                    if state == "missing":
+                        record.field_status[field] = "extraction_error"
+                record.warnings.append("Source component failed to load")
+            if (incomplete or "missing" in record.field_status.values()
+                    or "Source component failed to load" in record.warnings):
+                if attempt.retry_state.attempt_number < cfg.retries_per_url:
+                    raise TransientSourceError("Retrying incomplete factsheet components")
             return record
     raise RuntimeError("No collection attempt was made")
 
 def validate_sectors(rows: list[SectorRecord], total: int | None = None) -> None:
-    names = [row.name.strip() for row in rows]
-    if not names or any(not name for name in names) or len(names) != len(set(names)):
-        raise ExtractionError("Empty, blank, or duplicate sectors returned")
+    seen = {}
+    if not rows:
+        raise ExtractionError("Empty sector table")
+    for row in rows:
+        key = clean(row.name).casefold()
+        if not key.startswith("ia ") or not key[3:].strip():
+            raise ExtractionError(f"Unexpected IA sector name: {row.name!r}")
+        if key in seen:
+            kind = "Conflicting duplicate" if seen[key].performance != row.performance else "Duplicate"
+            raise ExtractionError(f"{kind} sector: {row.name}")
+        seen[key] = row
     if total is not None and len(rows) != total:
         raise ExtractionError(f"Incomplete sectors: expected {total}, got {len(rows)}")
 
@@ -257,26 +375,31 @@ def collect_sector_page(page: Page) -> list[SectorRecord]:
     positions = header_map(rows[0], SECTOR_PERIODS)
     data = page.locator(SECTORS_TABLE_CONTAINER).locator("tbody tr").evaluate_all(
         "els => els.map(r => ({cells:Array.from(r.cells).map(c=>c.textContent.trim()),href:r.cells[0]?.querySelector('a')?.getAttribute('href')}))")
+    caption = table.locator("caption").all_text_contents()
+    source_date = None
+    for value in caption:
+        date = re.search(r"(?:as (?:at|of)|to)\s*:?\s*(\d{2}/\d{2}/\d{4})\b", value, re.I)
+        if date:
+            source_date = effective_date(date.group(1))
     result = []
     for row in data:
         cells = row["cells"]
         if len(cells) < 2:  # pagination or non-data footer
             continue
         result.append(SectorRecord(name=clean(cells[0]), performance=performance(cells, positions),
-            source_url=urljoin(page.url, row["href"]) if row["href"] else None))
-    validate_sectors(result)
+            source_date=source_date, source_url=urljoin(page.url, row["href"]) if row["href"] else page.url))
     return result
 
-def collect_sectors(ctx: BrowserContext, cfg: Config) -> list[SectorRecord]:
+def collect_sectors(ctx: BrowserContext, cfg: Config, audit: RunResult | None = None) -> list[SectorRecord]:
     for attempt in attempts(cfg):
         with attempt, opened_page(ctx, SECTORS_URL, cfg) as page:
             try:
-                return paginate_sectors(page, cfg)
+                return paginate_sectors(page, cfg, audit)
             except AssertionError as exc:
                 raise TransientSourceError("Sector table did not finish loading or changing") from exc
     raise RuntimeError("No collection attempt was made")
 
-def paginate_sectors(page: Page, cfg: Config) -> list[SectorRecord]:
+def paginate_sectors(page: Page, cfg: Config, audit: RunResult | None = None) -> list[SectorRecord]:
     table = page.locator(SECTORS_TABLE_CONTAINER)
     first = table.locator("tbody tr td:first-child").first
     expect(first).to_have_text(re.compile(r"IA .+"), timeout=cfg.nav_timeout_sec * 1000)
@@ -286,10 +409,27 @@ def paginate_sectors(page: Page, cfg: Config) -> list[SectorRecord]:
         expect(total_el).to_have_text(re.compile(r"\s*\d+\s*"))
         total = int(total_el.inner_text())
     all_rows = []
-    current = 1
+    seen_pages = set()
+    current = last_seen = 1
+    if audit is not None:
+        audit.retrieved_sector_rows = 0
+        audit.observed_sector_keys.clear()
     while True:
         rows = collect_sector_page(page)
-        validate_sectors(all_rows + rows)
+        signature = tuple(sorted(clean(row.name).casefold() for row in rows))
+        if audit is not None:
+            audit.retrieved_sector_rows += len(rows)
+            audit.observed_sector_keys.update(signature)
+        try:
+            validate_sectors(all_rows + rows)
+        except ExtractionError as exc:
+            if "Conflicting duplicate" in str(exc):
+                if audit is not None:
+                    audit.conflicting_records += 1
+            elif signature in seen_pages:
+                raise ExtractionError(f"Repeated sector page {current}") from exc
+            raise
+        seen_pages.add(signature)
         all_rows.extend(rows)
         buttons = table.locator(".set-page")
         numbers = [int(text) for text in buttons.all_text_contents() if text.strip().isdigit()]
@@ -297,16 +437,20 @@ def paginate_sectors(page: Page, cfg: Config) -> list[SectorRecord]:
             if total is None or len(all_rows) != total:
                 raise ExtractionError("Sector pagination controls are missing")
             break
-        if current >= max(numbers):
+        last_seen = max(last_seen, *numbers)
+        if current == last_seen and current in numbers:
             break
         if current >= 100:
             raise ExtractionError("Sector pagination exceeded safety limit")
         next_button = buttons.filter(has_text=re.compile(rf"^\s*{current + 1}\s*$"))
         if next_button.count() != 1:
             raise ExtractionError(f"Missing or ambiguous sector page {current + 1}")
-        previous_name = rows[0].name
+        previous_names = table.locator("tbody tr td:first-child").all_text_contents()
         next_button.click(timeout=cfg.nav_timeout_sec * 1000)
-        expect(first).not_to_have_text(previous_name, timeout=cfg.nav_timeout_sec * 1000)
+        try:
+            expect(table.locator("tbody tr td:first-child")).not_to_have_text(previous_names, timeout=cfg.nav_timeout_sec * 1000)
+        except AssertionError as exc:
+            raise TransientSourceError(f"Repeated sector page {current} after selecting {current + 1}") from exc
         expect(first).to_have_text(re.compile(r"IA .+"), timeout=cfg.nav_timeout_sec * 1000)
         current += 1
     validate_sectors(all_rows, total)

@@ -64,7 +64,7 @@ Share the spreadsheet with a service account and set either `GOOGLE_APPLICATION_
 
 A complete validated run publishes:
 
-- `YYYYMMDD_funds.csv` and `YYYYMMDD_sectors.csv`, preserving legacy columns, column order, CSV index, and two-decimal numeric formatting.
+- `YYYYMMDD_funds.csv` and `YYYYMMDD_sectors.csv`, keeping the legacy columns first, with the CSV index and two-decimal numeric formatting.
 - A unique directory under `runs/<run-id>/` containing both CSVs and `run.json` diagnostic metadata.
 - `latest.json`, identifying the coherent successful snapshot. Resolve its CSV filenames relative to its `snapshot` directory.
 
@@ -72,11 +72,21 @@ Partial and failed collections are marked explicitly and do not replace the last
 
 The `price` column uses an explicitly labeled mid quote where available, otherwise bid and then offer, selected from the exact share-class row. Factsheet links and the Citicode identifier distinguish classes with identical names. Unit grids and merged bid/offer cells are supported even when they are inside hidden tabs. Price units and dates are retained in diagnostic metadata.
 
-The legacy `Quartile` column retains the first, 3-month quartile. The source includes separate rankings for other periods; they are not added to the CSV schema in this phase.
+The legacy `Quartile` column reads the **3-month** cell of Trustnet's Cumulative Performance quartile row by header. Some factsheets have a leading 1-month column. Trustnet supplies separate rankings for other periods when available. The funds CSV also appends `quartile_3m`, `quartile_6m`, `quartile_1y`, `quartile_3y`, and `quartile_5y` from the corresponding Trustnet ranking cells. Each period has its own field status. `Quartile` and `quartile_3m` share the same source cell. The factsheet's performance criteria can specify the main unit within the sector as the basis for ranking.
+
+Returns are cumulative percentages as supplied by Trustnet. Blank numeric cells represent absent values. Prices retain the legacy quote format. A pence quote such as `122.0200p` exports as `122.0200` with `price_unit=p`. Other explicit suffixes remain in the price text. No currency or unit conversion is applied.
+
+The funds CSV appends `sector_comparison_status`, `isin`, `source_url`, `normalized_url`, `extracted_at`, `performance_date`, `price_date`, `currency`, `price_unit`, and `field_status`. The sectors CSV appends `source_url`, `performance_date`, and `extracted_at`. `extracted_at` is timezone-aware. Effective dates use `DD/MM/YYYY` when the source identifies the relevant period or quote date. Fund performance dates may appear in the Cumulative Performance criteria tooltip. A date more than 31 days old, or a future date, raises a review warning for fund data.
+
+Comparison statuses are `matched`, `unclassified`, `outside_ia_universe`, `missing_ia_sector`, `missing_classification`, and `extraction_error`. `field_status` is a JSON object in the CSV. It uses `extracted`, `unavailable` for source placeholders such as dashes or N/A, `not_applicable` for explicit source labels, `missing` for absent or empty cells, and `extraction_error` for invalid or failed fields. Trustnet can show dash placeholders across all quartile periods, including for an IA-classified fund. Some factsheets omit the risk score even when another Trustnet page displays a score.
+
+An optional input `ISIN` header lets you supply the expected share class. The collector validates the ISIN checksum and checks the requested factsheet identity against the destination and any available source Citicode. The latest successful snapshot supplies historical identity and classification checks. Tracking parameters and fragments are ignored when detecting duplicate input URLs. Conflicting references to the same share class are reported for review.
 
 CSV publication stages a run, keeps previous compatibility exports for recovery, and replaces each file individually. Two separate legacy files are not an atomic transaction: `latest.json` and its immutable snapshot identify the complete dataset. Failed alias publication attempts are rolled back where the filesystem allows recovery. Old run directories are not deleted automatically.
 
-Exit codes: **0** successful complete run or input check; **2** partial/verification run; **1** failure. Warnings explain optional unavailable source fields. Missing required fund/IA sector coverage prevents successful publication. Funds in other universes retain their fund data, with an explicit warning that an IA-only sector export cannot support their sector comparison. IA Unclassified and IA Not Yet Assigned are explicitly reported as having no published benchmark; no sector values are invented for them.
+Exit code **0** indicates a successful run or input check, **2** indicates a partial or verification run, and **1** indicates failure. Optional-field warnings can accompany a publishable run. Missing fund or required IA sector coverage and structural performance gaps prevent the dated aliases and latest pointer from advancing. Expected classification and source limitations appear in the informational counts.
+
+The `summary` object in each run's `run.json` reports fund outcomes, identity and sector counts, comparison statuses, missing values, and warning and error details. `PASS` means no material issues or unexpected warnings were found. `PASS_WITH_WARNINGS` indicates unexpected limitations or a verification subset. `FAIL` indicates material integrity or publication problems. The console prints the same counts and the snapshot location.
 
 Collection is sequential. Trustnet component or navigation failures are retried with bounded backoff; structural parsing errors are reported rather than guessed. Run duration depends on the number of funds and source responsiveness.
 

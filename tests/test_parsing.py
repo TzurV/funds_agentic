@@ -41,7 +41,8 @@ def test_real_table_shape_and_named_price_field():
     assert fund.quartile == 2
     assert fund.fe_risk == 141
     assert fund.performance["3m"] is None
-    assert "Source return unavailable: 3m" in fund.warnings
+    assert fund.field_status["3m"] == "unavailable"
+    assert not fund.warnings
 
 def test_conflicting_duplicate_tables_are_rejected():
     with pytest.raises(ExtractionError, match="Conflicting cumulative"):
@@ -90,8 +91,9 @@ def test_alternate_unit_grid_uses_exact_share_class_and_header_positions():
 def test_misaligned_unit_grid_is_not_guessed():
     tables = [[HEADERS, ["Fund", "1", "2", "3", "4", "5"]],
               [["Name", "Currency", "Bid", "Offer", "Date"], ["Fund", "GBX", "10p", "06/11/2026"]]]
-    with pytest.raises(ExtractionError, match="align"):
-        parse_fund_tables("Fund", tables, InputFund(url="test"), "IA Global", None)
+    record = parse_fund_tables("Fund", tables, InputFund(url="test"), "IA Global", None)
+    assert record.price is None and record.performance["3m"] == 1
+    assert any("align" in warning for warning in record.warnings)
 
 
 def test_explicit_bid_label_is_a_price_field():

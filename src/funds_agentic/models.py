@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 import math
 
 FUND_PERIODS = ("3m", "6m", "1y", "3y", "5y")
+QUARTILE_COLUMNS = tuple(f"quartile_{period}" for period in FUND_PERIODS)
 SECTOR_PERIODS = ("1m", *FUND_PERIODS)
 
 class Config(BaseModel):
@@ -36,6 +37,9 @@ class Config(BaseModel):
 
 class InputFund(BaseModel):
     url: str
+    source_url: str | None = None
+    duplicate_urls: list[str] = Field(default_factory=list)
+    expected_isin: str | None = None
     hold: bool = False
     holding_pct: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
 
@@ -60,12 +64,24 @@ class SectorRecord(BaseModel):
 class FundRecord(BaseModel):
     name: str = Field(min_length=1)
     url: str
+    source_url: str | None = None
+    normalized_url: str | None = None
+    isin: str | None = None
+    currency: str | None = None
+    sector_comparison_status: Literal["matched", "unclassified", "outside_ia_universe",
+        "missing_ia_sector", "missing_classification", "extraction_error"] = "missing_classification"
+    field_status: dict[str, Literal["extracted", "unavailable", "not_applicable", "missing", "extraction_error"]] = Field(default_factory=dict)
     performance: dict[str, float | None]
     hold: bool = False
     holding_pct: float | None = None
     sector: str | None = None
     sector_url: str | None = None
     quartile: int | None = Field(default=None, ge=1, le=4)
+    quartile_3m: int | None = Field(default=None, ge=1, le=4)
+    quartile_6m: int | None = Field(default=None, ge=1, le=4)
+    quartile_1y: int | None = Field(default=None, ge=1, le=4)
+    quartile_3y: int | None = Field(default=None, ge=1, le=4)
+    quartile_5y: int | None = Field(default=None, ge=1, le=4)
     fe_risk: int | None = Field(default=None, ge=0)
     price: str | None = None
     price_unit: str | None = None
@@ -95,6 +111,12 @@ class RunResult(BaseModel):
     meta: RunMeta
     status: Literal["success", "partial", "failed"] = "failed"
     requested: int = 0
+    duplicate_input_urls: list[str] = Field(default_factory=list)
+    duplicate_funds: int = 0
+    conflicting_records: int = 0
+    retrieved_sector_rows: int = 0
+    observed_sector_keys: set[str] = Field(default_factory=set)
+    missing_ia_sectors: list[str] = Field(default_factory=list)
     funds: list[FundRecord] = Field(default_factory=list)
     sectors: list[SectorRecord] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)

@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import math
 import os
-from urllib.parse import urlsplit, urlunsplit
+import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from .parsing import valid_isin
 import pandas as pd
 from .models import Config, InputFund
 from .utils.logging_setup import setup_logger
@@ -23,6 +25,18 @@ def fund_url(value: str) -> str:
             or "/factsheets/" not in url.path.lower()):
         raise ValueError("Expected a Trustnet factsheet URL")
     return urlunsplit(("https", "www.trustnet.com", url.path.rstrip("/"), url.query, ""))
+
+def normalized_url(value: str) -> str:
+    url = urlsplit(fund_url(value))
+    query = [(k, v) for k, v in parse_qsl(url.query, keep_blank_values=True)
+             if not k.lower().startswith("utm_") and k.lower() not in {"gclid", "fbclid"}]
+    return urlunsplit((url.scheme, url.netloc, url.path.lower(), urlencode(query), ""))
+
+
+def factsheet_key(url: str) -> str | None:
+    match = re.search(r"/factsheets/([^/]+)/([^/]+)(?:/|$)", urlsplit(url).path, re.I)
+    return "/".join(match.groups()).upper() if match else None
+
 
 def to_bool(value: object) -> bool:
     if pd.isna(value):
@@ -72,12 +86,22 @@ def rows_from_frame(df: pd.DataFrame, cfg: Config, *, excel: bool) -> list[Input
         if pd.isna(value) or not str(value).strip():
             continue
         try:
-            record = InputFund(url=fund_url(str(value)),
+            source = str(value).strip()
+            isin = row[headers["isin"]] if "isin" in headers else None
+            record = InputFund(url=fund_url(source), source_url=source,
+                expected_isin=valid_isin(str(isin)) if pd.notna(isin) and str(isin).strip() else None,
                 hold=to_bool(row[columns["hold"]]) if columns["hold"] is not None else False,
                 holding_pct=to_pct(row[columns["holding"]]) if columns["holding"] is not None else None)
-            if record.url in found and found[record.url] != record:
-                raise ValueError("Conflicting duplicate fund URL")
-            found[record.url] = record
+            key = normalized_url(source)
+            previous = found.get(key)
+            if previous:
+                if ((previous.hold, previous.holding_pct) != (record.hold, record.holding_pct)
+                        or previous.expected_isin and record.expected_isin and previous.expected_isin != record.expected_isin):
+                    raise ValueError("Conflicting duplicate fund URL")
+                previous.expected_isin = previous.expected_isin or record.expected_isin
+                previous.duplicate_urls.append(source)
+            else:
+                found[key] = record
         except (ValueError, TypeError) as exc:
             raise ValueError(f"Input row {offset}: {exc}") from exc
     if not found:

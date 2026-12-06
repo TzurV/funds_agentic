@@ -6,10 +6,35 @@ import re
 class ExtractionError(ValueError):
     """Source structure or a value cannot be interpreted safely."""
 
-MISSING = {"", "-", "--", "\u2014", "\u2013", "n/a", "na", "n.a.", "not available"}
+class IdentityError(ExtractionError):
+    """Evidence identifies a different share class."""
+
+MISSING = {"not applicable", "", "-", "--", "\u2014", "\u2013", "n/a", "na", "n.a.", "not available"}
 
 def clean(text: str) -> str:
     return " ".join(text.split())
+
+def cell_status(value: str | None) -> str:
+    if value is None or not clean(value):
+        return "missing"
+    token = clean(value).casefold()
+    if token == "not applicable":
+        return "not_applicable"
+    return "unavailable" if token in MISSING else "extracted"
+
+
+def valid_isin(raw: str) -> str:
+    value = clean(raw).upper()
+    if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", value):
+        digits = "".join(str(int(char, 36)) for char in value)
+        total = 0
+        for index, char in enumerate(reversed(digits)):
+            n = int(char) * (2 if index % 2 else 1)
+            total += n // 10 + n % 10
+        if total % 10 == 0:
+            return value
+    raise ExtractionError(f"Invalid ISIN: {raw!r}")
+
 
 def period(text: str) -> str | None:
     match = re.fullmatch(r"(1|3|5|6)\s*(m|y)(?:\s*\(%?\))?", clean(text).lower())
@@ -19,6 +44,8 @@ def number(text: str) -> float | None:
     value = clean(text).lower().replace("\u2212", "-").removesuffix("%").strip()
     if value in MISSING:
         return None
+    if "," in value and not re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", value):
+        raise ExtractionError(f"Invalid numeric grouping: {text!r}")
     try:
         result = float(value.replace(",", ""))
     except ValueError as exc:
@@ -54,6 +81,6 @@ def ranking(value: str) -> int | None:
     text = clean(value)
     if text.lower() in MISSING:
         return None
-    if not re.fullmatch(r"[1-4](?:st|nd|rd|th)?", text, re.I):
+    if not re.fullmatch(r"(?:[1-4]|1st|2nd|3rd|4th)", text, re.I):
         raise ExtractionError(f"Invalid quartile: {value!r}")
     return int(text[0])

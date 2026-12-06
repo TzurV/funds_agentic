@@ -5,6 +5,7 @@ import sys
 from .config import build_parser, load_config
 from .inputs import load_inputs
 from .service import run
+from .quality import summary
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
@@ -16,7 +17,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": "ready", "input_funds": len(records), "output_dir": str(config.output_dir)}, indent=2))
             return 0
         result = run(config)
-        print(result.model_dump_json(indent=2, exclude={"funds", "sectors"}))
+        report = summary(result)
+        for key in ("warnings", "errors"):
+            report[key] = len(report[key])
+        print(json.dumps({"status": result.status, "snapshot": result.snapshot_dir, **report}, indent=2))
         return {"success": 0, "partial": 2, "failed": 1}[result.status]
     except (ValueError, OSError) as exc:
         print(f"Configuration/input error: {exc}", file=sys.stderr)

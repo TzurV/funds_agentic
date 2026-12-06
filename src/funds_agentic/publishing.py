@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 import shutil
 import socket
-from .models import Config, RunResult
+from .models import Config, RunResult, QUARTILE_COLUMNS
+from .quality import summary
 
 FUNDS_COLUMNS = ["date", "fundName", "Quartile", "FERisk", "3m", "6m", "1y", "3y", "5y",
-                 "url", "Hold", "Holding%", "Sector", "SectorUrl", "price"]
-SECTORS_COLUMNS = ["date", "sectorName", "1m", "3m", "6m", "1y", "3y", "5y"]
+                 "url", "Hold", "Holding%", "Sector", "SectorUrl", "price", "sector_comparison_status", "isin", "source_url",
+                 "normalized_url", "extracted_at", "performance_date", "price_date", "currency", "price_unit", "field_status", *QUARTILE_COLUMNS]
+SECTORS_COLUMNS = ["date", "sectorName", "1m", "3m", "6m", "1y", "3y", "5y", "source_url", "performance_date", "extracted_at"]
 
 @contextmanager
 def output_lock(directory: Path):
@@ -36,7 +38,8 @@ def atomic_json(path: Path, data: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 def write_manifest(result: RunResult) -> None:
-    data = result.model_dump(mode="json", exclude={"funds", "sectors"})
+    data = result.model_dump(mode="json", exclude={"funds", "sectors", "observed_sector_keys"})
+    data["summary"] = summary(result)
     data["collected_funds"] = len(result.funds)
     data["collected_sectors"] = len(result.sectors)
     data["fund_source_dates"] = {row.url: row.source_date for row in result.funds}
@@ -55,11 +58,20 @@ def publish_result(result: RunResult, cfg: Config) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     funds = [{"date": result.meta.timestamp, "fundName": r.name, "Quartile": r.quartile,
               "FERisk": r.fe_risk, **r.performance, "url": r.url, "Hold": r.hold,
-              "Holding%": r.holding_pct, "Sector": r.sector, "SectorUrl": r.sector_url, "price": r.price}
+              "Holding%": r.holding_pct, "Sector": r.sector, "SectorUrl": r.sector_url, "price": r.price,
+              "sector_comparison_status": r.sector_comparison_status, "isin": r.isin,
+              "source_url": r.source_url or r.url, "normalized_url": r.normalized_url,
+              "extracted_at": result.meta.retrieved_at, "performance_date": r.source_date,
+              "price_date": r.price_date, "currency": r.currency, "price_unit": r.price_unit,
+              "field_status": json.dumps(r.field_status, sort_keys=True),
+              **{column: getattr(r, column) for column in QUARTILE_COLUMNS}}
              for r in result.funds]
-    sectors = [{"date": result.meta.timestamp, "sectorName": r.name, **r.performance} for r in result.sectors]
+    sectors = [{"date": result.meta.timestamp, "sectorName": r.name, **r.performance, "source_url": r.source_url,
+                "performance_date": r.source_date, "extracted_at": result.meta.retrieved_at} for r in result.sectors]
     names = [f"{result.meta.run_date}_funds.csv", f"{result.meta.run_date}_sectors.csv"]
     for rows, columns, name in zip((funds, sectors), (FUNDS_COLUMNS, SECTORS_COLUMNS), names):
+        if any(set(row) != set(columns) for row in rows):
+            raise ValueError(f"Invalid output schema for {name}")
         pd.DataFrame(rows, columns=columns).to_csv(stage / name, index=True, float_format="%.2f")
     os.replace(stage, destination)
     result.snapshot_dir = str(destination)

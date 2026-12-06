@@ -77,7 +77,7 @@ def test_service_closes_session_and_preserves_latest_on_fund_failure(tmp_path, m
     def fail(*args): raise ValueError("missing performance table")
     monkeypatch.setattr(service, "collect_fund", fail)
     actual = service.run(cfg)
-    assert actual.status == "partial" and actual.errors
+    assert actual.status == "failed" and actual.errors
     assert closed == [True]
     assert (tmp_path / "latest.json").read_bytes() == previous
 
@@ -93,7 +93,8 @@ def test_non_ia_sector_is_explicitly_unavailable_not_a_missing_ia_sector():
     actual.funds[0].sector = "IT UK Equity Income"
     service.validate_coverage(actual)
     assert not actual.errors
-    assert any("outside the IA universe" in warning for warning in actual.warnings)
+    assert not actual.warnings
+    assert actual.funds[0].sector_comparison_status == "outside_ia_universe"
 
 
 def test_explicit_unclassified_sector_does_not_invent_benchmark():
@@ -101,4 +102,5 @@ def test_explicit_unclassified_sector_does_not_invent_benchmark():
     actual.funds[0].sector = "IA Unclassified"
     service.validate_coverage(actual)
     assert not actual.errors
-    assert any("no IA sector comparison" in warning for warning in actual.warnings)
+    assert not actual.warnings
+    assert actual.funds[0].sector_comparison_status == "unclassified"

@@ -1,77 +1,77 @@
 """Ordinary typed functions compose the collection and publishing workflow."""
 from __future__ import annotations
 import time
+from pathlib import Path
+from pydantic import ValidationError
 from .collection import browser_session, collect_fund, collect_sectors
 from .inputs import load_inputs
 from .models import Config, RunMeta, RunResult
+from .parsing import IdentityError
 from .publishing import output_lock, publish_result, write_manifest
+from .quality import check_history, summary, validate_coverage
 from .utils.logging_setup import setup_logger
 
 logger = setup_logger()
 
-def validate_coverage(result: RunResult) -> None:
-    sector_names = {row.name for row in result.sectors}
-    unavailable = {"ia unclassified", "ia not yet assigned"}
-    excluded = sorted({fund.sector for fund in result.funds if fund.sector and fund.sector.casefold() in unavailable})
-    if excluded:
-        result.warnings.append("Source supplies no IA sector comparison for: " + ", ".join(excluded))
-    missing = sorted({fund.sector for fund in result.funds if fund.sector and fund.sector.startswith("IA ") and fund.sector.casefold() not in unavailable and fund.sector not in sector_names})
-    outside = sorted({fund.sector for fund in result.funds if fund.sector and not fund.sector.startswith("IA ")})
-    if outside:
-        result.warnings.append("Sector comparison unavailable outside the IA universe: " + ", ".join(outside))
-    unidentified = [fund.name for fund in result.funds if not fund.sector]
-    if missing:
-        result.errors.append("Missing sectors required by funds: " + ", ".join(missing))
-    if unidentified:
-        result.errors.append("Sector identification failed: " + ", ".join(unidentified))
-    if len(result.funds) != result.requested:
-        result.errors.append(f"Incomplete funds: {len(result.funds)}/{result.requested}")
-    if not result.sectors:
-        result.errors.append("Sector collection is empty")
 
 def run(cfg: Config) -> RunResult:
     result = RunResult(meta=RunMeta.now())
     started = time.monotonic()
     try:
-        records = load_inputs(cfg)
-        result.requested = len(records)
-        if cfg.limit:
-            records = records[:cfg.limit]
-            result.requested = len(records)
-            result.warnings.append("Verification subset: compatibility exports will not be published")
         with output_lock(cfg.output_dir):
-            try:
-                with browser_session(cfg) as context:
+            records = load_inputs(cfg)
+            if cfg.limit:
+                records = records[:cfg.limit]
+                result.warnings.append("Verification subset: compatibility exports will not be published")
+            result.requested = len(records)
+            result.duplicate_input_urls = [url for r in records for url in r.duplicate_urls]
+            if result.duplicate_input_urls:
+                result.warnings.append(f"Duplicate input references: {len(result.duplicate_input_urls)}")
+            with browser_session(cfg) as context:
+                try:
+                    result.sectors = collect_sectors(context, cfg, result)
+                except Exception as exc:
+                    result.errors.append(f"Sector collection failed: {exc}")
+                for rec in records:
                     try:
-                        result.sectors = collect_sectors(context, cfg)
+                        result.funds.append(collect_fund(context, rec, cfg))
+                    except (IdentityError, ValidationError) as exc:
+                        result.errors.append(f"{rec.url}: {exc}")
                     except Exception as exc:
-                        result.errors.append(f"Sector collection failed: {exc}")
-                    for index, rec in enumerate(records, 1):
-                        try:
-                            result.funds.append(collect_fund(context, rec, cfg))
-                            logger.info("fund_collected", extra={"kv": {"completed": index, "total": len(records), "url": rec.url}})
-                        except Exception as exc:
-                            result.errors.append(f"Fund collection failed for {rec.url}: {exc}")
-                            logger.warning("fund_failed", extra={"kv": {"completed": index, "total": len(records), "url": rec.url, "error": str(exc)}})
-            except Exception as exc:
-                result.errors.append(f"Browser session failed: {exc}")
+                        result.warnings.append(f"Fund collection failed for {rec.url}: {exc}")
             validate_coverage(result)
-            result.status = "partial" if result.errors or cfg.limit else "success"
-            if not result.funds and not result.sectors:
-                result.status = "failed"
+            check_history(result, cfg.output_dir)
+            partial = (cfg.limit or result.requested != len(result.funds) or result.missing_ia_sectors
+                       or any(f.sector_comparison_status in {"extraction_error", "missing_classification"}
+                              or any(f.field_status.get(period) in {"missing", "extraction_error"}
+                                     for period in f.performance)
+                              for f in result.funds))
+            result.status = "failed" if result.errors else "partial" if partial else "success"
             result.duration_sec = round(time.monotonic() - started, 2)
-            try:
-                publish_result(result, cfg)
-            except Exception as exc:
-                result.status = "failed"
-                result.errors.append(f"CSV publication failed: {exc}")
-                if result.snapshot_dir:
-                    write_manifest(result)
+            publish_result(result, cfg)
     except Exception as exc:
         result.status = "failed"
-        result.errors.append(str(exc))
-    result.duration_sec = round(time.monotonic() - started, 2)
-    logger.info("run_finished", extra={"kv": {"run_id": result.meta.run_id, "status": result.status,
-        "funds": len(result.funds), "requested": result.requested, "sectors": len(result.sectors),
-        "duration_sec": result.duration_sec, "snapshot": result.snapshot_dir}})
+        result.errors.append(f"{type(exc).__name__}: {exc}")
+        if "Conflicting duplicate fund URL" in str(exc):
+            result.conflicting_records += 1
+        result.duration_sec = round(time.monotonic() - started, 2)
+        try:
+            # A new run ID is safe even if input, lock acquisition or CSV staging failed.
+            path = Path(result.snapshot_dir) if result.snapshot_dir else cfg.output_dir / "runs" / result.meta.run_id
+            path.mkdir(parents=True, exist_ok=True)
+            result.snapshot_dir = str(path)
+            write_manifest(result)
+        except OSError as write_error:
+            result.errors.append(f"Cannot save run summary: {write_error}")
+    report = summary(result)
+    for message in result.errors:
+        logger.error(message)
+    for message in result.warnings:
+        logger.warning(message)
+    if any(f.warnings for f in result.funds):
+        logger.warning("Fund field warnings are detailed in run.json")
+    logger.info("run_finished", extra={"kv": {"quality": report["quality_status"], "status": result.status,
+        "matched": report["matched_funds"], "outside_ia": report["outside_ia_universe"],
+        "unclassified": report["unclassified"], "fields": report["field_status_counts"],
+        "snapshot": result.snapshot_dir}})
     return result

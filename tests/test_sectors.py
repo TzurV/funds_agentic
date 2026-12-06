@@ -1,6 +1,6 @@
 import pytest
 from playwright.sync_api import sync_playwright
-from funds_agentic.collection import paginate_sectors, validate_sectors
+from funds_agentic.collection import paginate_sectors, validate_sectors, TransientSourceError
 from funds_agentic.models import Config, SectorRecord
 from funds_agentic.parsing import ExtractionError
 
@@ -31,7 +31,7 @@ def test_pagination_ignores_decoy_and_waits_for_real_data(browser, stuck):
                 document.querySelector('tbody td').textContent = 'IA Volatility Managed', 150)''')
         cfg = Config(input_path="unused", output_dir="unused", nav_timeout_sec=1)
         if stuck:
-            with pytest.raises(AssertionError): paginate_sectors(page, cfg)
+            with pytest.raises(TransientSourceError, match="Repeated sector page"): paginate_sectors(page, cfg)
         else:
             rows = paginate_sectors(page, cfg)
             assert [r.name for r in rows] == ["IA Global", "IA Volatility Managed"]
@@ -51,8 +51,9 @@ def test_delayed_unit_grid_preserves_merged_price_columns_and_date(browser, titl
     from funds_agentic.models import InputFund
     context = browser.new_context()
     html = '''<h1>Fund I</h1><a href="/fund/sectors?sector=O:G">IA Global</a>
-    <table><tr><th>Key</th><th>3 m</th><th>6 m</th><th>1 y</th><th>3 y</th><th>5 y</th></tr>
+    <div><table><tr><th>Key</th><th>3 m</th><th>6 m</th><th>1 y</th><th>3 y</th><th>5 y</th></tr>
     <tr><td>Fund I</td><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td></tr></table>
+    <tooltip><span data-bs-content="Performance as at 05/11/2026.">Performance criteria</span></tooltip></div>
     <section class="component" style="display:none"><h2>__TITLE__</h2><table>
     <thead><tr><th>Name</th><th>Currency</th><th>Bid</th><th>Offer</th><th>Date</th></tr></thead>
     <tbody id="units"></tbody></table></section>
@@ -64,6 +65,7 @@ def test_delayed_unit_grid_preserves_merged_price_columns_and_date(browser, titl
         record = collect_fund(context, InputFund(url="https://www.trustnet.com/factsheets/o/test/fund"),
                               Config(input_path="unused", output_dir="unused", nav_timeout_sec=2))
         assert record.price == "118.1700" and record.price_date == "06/11/2026"
+        assert record.source_date == "05/11/2026"
         assert not context.pages
     finally:
         context.close()
@@ -74,8 +76,9 @@ def test_duplicate_share_class_names_use_factsheet_links_and_citicode(browser):
     from funds_agentic.models import InputFund
     context = browser.new_context()
     html = '''<h1>Fund I</h1><a href="/fund/sectors?sector=O:G">IA Global</a>
-    <table><tr><th>Key</th><th>3 m</th><th>6 m</th><th>1 y</th><th>3 y</th><th>5 y</th></tr>
+    <div><table><tr><th>Key</th><th>3 m</th><th>6 m</th><th>1 y</th><th>3 y</th><th>5 y</th></tr>
     <tr><td>Fund I</td><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td></tr></table>
+    <tooltip><span data-bs-content="Performance as at 05/11/2026.">Performance criteria</span></tooltip></div>
     <section class="component" style="display:none"><h2>Unit Details</h2>
     <table><tr><th>Name</th><th>Currency</th><th>Bid</th><th>Offer</th><th>Date</th></tr>
     <tr><td><a href="/factsheets/E/AZFEE/other">Fund I</a></td><td>GBP</td><td colspan="2">589.7800p</td><td>06/11/2026</td></tr>
